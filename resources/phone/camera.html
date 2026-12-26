@@ -1,0 +1,942 @@
+<!DOCTYPE html>
+<!--
+Copyright (C) 2026 Ruben
+SPDX-License-Identifier: AGPL-3.0-only
+
+The page that makes a phone the camera of GuitarCam. GuitarCam itself serves it over the local network; nothing is
+stored on the phone or sent anywhere else.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>GuitarCam camera</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; min-height: 100dvh; display: flex; flex-direction: column; background: #111315;
+         color: #f2f3f5; font: 17px/1.4 system-ui, -apple-system, sans-serif; }
+  main { flex: 1; display: flex; flex-direction: column; justify-content: center; gap: 16px; max-width: 34rem;
+         width: 100%; margin: 0 auto; padding: max(16px, env(safe-area-inset-top)) 16px max(16px, env(safe-area-inset-bottom)); }
+  h1 { margin: 0; font-size: 24px; }
+  p, ol { margin: 0; }
+  li + li { margin-top: 8px; }
+  video { width: 100%; max-height: 60vh; background: #000; border-radius: 10px; object-fit: contain; }
+  button, a.button { display: block; width: 100%; min-height: 48px; padding: 12px 16px; border: 0; border-radius: 6px;
+         background: #33383d; color: inherit; font: inherit; font-weight: 600; text-align: center; text-decoration: none; }
+  button.main { background: #f2f3f5; color: #111315; }
+  button:disabled { opacity: 0.5; }
+  button:focus-visible, a:focus-visible { outline: 3px solid #7cb7ff; outline-offset: 2px; }
+  #state { font-size: 20px; font-weight: 600; }
+  #state.recording::before { content: "\25CF  "; color: #ff5a52; }
+  #detail { color: #b9bec4; }
+  [hidden] { display: none !important; }
+  @media (orientation: landscape) and (max-height: 500px) {
+    #camera { display: grid; grid-template-columns: 3fr 2fr; align-content: center; gap: 12px 16px; max-width: none;
+              padding-left: max(16px, env(safe-area-inset-left)); padding-right: max(16px, env(safe-area-inset-right)); }
+    #camera video { grid-row: 1 / span 4; max-height: calc(100dvh - 32px); }
+    #camera > :not(video) { grid-column: 2; }
+  }
+</style>
+</head>
+<body>
+<main id="welcome">
+  <h1>Film with this phone</h1>
+  <p>GuitarCam on your PC shows and records what this phone sees. The video goes straight to the PC: nothing is kept on
+     the phone, and the microphone is not used.</p>
+  <button class="main" id="start">Use this camera</button>
+  <p id="problem" role="alert" hidden></p>
+  <button id="refused" hidden>The browser does not ask for the camera</button>
+  <button id="trust">Remove the browser's security warning</button>
+</main>
+
+<main id="help" hidden>
+  <h1 id="helpTitle">This phone needs one more step</h1>
+  <p id="helpReason">The browser only lends the camera to pages it trusts, and it does not trust the one your PC makes for
+     you yet.</p>
+  <ol>
+    <li>Download the certificate of your PC and allow it. On an iPhone, only Safari can do this.</li>
+    <li>On an iPhone: open Settings, tap <b>Profile Downloaded</b> and install it. Then go to General &gt; About &gt;
+        Certificate Trust Settings and turn on <b>GuitarCam on this PC</b>.</li>
+    <li>On Android: open the security settings, choose to install a certificate (CA certificate) and pick the file.</li>
+    <li>Scan the code in GuitarCam again.</li>
+  </ol>
+  <p>Do it at home, in your own Wi-Fi. The certificate is only good for GuitarCam on this PC, and you can remove it in the
+     phone's settings at any time.</p>
+  <a class="button" id="certificate">Download the certificate</a>
+  <button id="back" hidden>Back</button>
+</main>
+
+<main id="camera" hidden>
+  <video id="video" playsinline muted autoplay aria-label="What the camera sees"></video>
+  <p id="state" role="status">Connecting&hellip;</p>
+  <p id="detail">Keep this page open and the screen on.</p>
+  <button id="turn">Use the other camera</button>
+  <button id="unreachable" hidden>It stays like this</button>
+</main>
+
+<script>
+'use strict';
+
+const $ = (id) => document.getElementById(id);
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+const microseconds = (ms) => Math.round(ms * 1000);
+
+const key = new URLSearchParams(location.search).get('k') ?? '';
+/// `performance.now()`, also counting the time the phone slept: many stop that clock meanwhile.
+let asleepMs = 0;
+let apartMs = Date.now() - performance.now();
+function clock() {
+  const now = performance.now();
+  const apart = Date.now() - now;
+  if (apart - apartMs > 500) {
+    asleepMs += apart - apartMs;
+  }
+  apartMs = apart;
+  return now + asleepMs;
+}
+
+// This page, different from any other and from itself after a reload.
+const page = Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, '0')).join('');
+
+const previewSide = 640;
+const previewEveryMs = 100;
+const keyFrameEveryUs = 1e6;
+const keepBeforeTakeUs = 2e6;
+// What waits for a slow network. Past this, frames are skipped rather than losing the page.
+const queueLimitBytes = 200 * 1024 * 1024;
+// Past this, the network is too slow for the video and not only for a moment.
+const lateBytes = 60 * 1024 * 1024;
+const smallestBatchBytes = 128 * 1024;
+const largestBatchBytes = 4 * 1024 * 1024;
+const largestBatchFrames = 100;
+const headerBytes = 16;
+
+class Replaced extends Error {}
+
+async function ask(path, params = {}, { body, timeoutMs = 10000 } = {}) {
+  const limit = new AbortController();
+  const timer = setTimeout(() => limit.abort(), timeoutMs);
+  try {
+    const query = new URLSearchParams({ k: key, p: page, ...params });
+    const answer = await fetch(`${path}?${query}`,
+      { method: body === undefined ? 'GET' : 'POST', body, signal: limit.signal, cache: 'no-store' });
+    if (answer.status === 403 || answer.status === 409) {
+      throw new Replaced();
+    }
+    if (!answer.ok) {
+      throw new Error(`The PC answered ${answer.status}`);
+    }
+    return await answer.text();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// --- The camera -------------------------------------------------------------------------------------------------------
+
+const video = $('video');
+let facing = 'environment';
+let stream = null;
+let cameraFps = 30;
+let size = { width: 0, height: 0, fps: 0 }; // what is recorded, as the phone is held
+// First, all the camera gives: its largest picture at its highest frame rate, never less. Only when this browser
+// refuses to compress that, or keeps failing at it, the next step that asks less.
+const most = { side: Infinity, fps: Infinity };
+const steps = [most, { side: 3840, fps: 60 }, { side: 3840, fps: 30 }, { side: 1920, fps: 60 }, { side: 1920, fps: 30 }];
+let step = 0;
+const picture = document.createElement('canvas');
+const pictureContext = picture.getContext('2d', { alpha: false });
+const small = document.createElement('canvas');
+const smallContext = small.getContext('2d', { alpha: false });
+
+/// What is asked of the camera on a step of `steps`; it gives the closest it can.
+function shape({ side, fps }) {
+  if (side === Infinity) { // the largest picture; `fastest` then asks for every frame the camera has at that size
+    return { width: { ideal: 3840 }, height: { ideal: 2160 }, frameRate: { ideal: 60 } };
+  }
+  return { width: { ideal: side }, height: { ideal: side * 9 / 16 }, frameRate: { ideal: fps, max: fps } };
+}
+
+let cameraNote = ''; // for the PC's log: what the camera offers and what it gave when asked
+
+function askCamera(asked) {
+  return navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: facing }, ...asked } });
+}
+
+function track() {
+  return stream.getVideoTracks()[0];
+}
+
+function given() {
+  const { width, height, frameRate } = track().getSettings();
+  return `${width}x${height}@${Math.round(frameRate ?? 0)}`;
+}
+
+/// Smooth movement before a large picture: the largest picture the camera gives at 60 frames per second, when it has
+/// them (a phone that gives 4K only at 30 then records 1080p at 60). Then any higher frame rate at that same size. When
+/// the browser does not give 60, the largest picture stays, as the phone is held.
+async function fastest() {
+  const offered = track().getCapabilities?.() ?? {};
+  cameraNote = `offers ${offered.width?.max}x${offered.height?.max} up to ${offered.frameRate?.max} fps; gave ${given()}`;
+  const highest = offered.frameRate?.max;
+  if (!highest) {
+    return;
+  }
+  const at = (fps, side) => ({ facingMode: { ideal: facing }, width: { ideal: side }, height: { ideal: side * 9 / 16 },
+                               frameRate: { min: fps - 1, ideal: fps } });
+  const rate = () => track().getSettings().frameRate ?? 0;
+  const area = () => (track().getSettings().width ?? 0) * (track().getSettings().height ?? 0);
+  const reaches = async (fps, side) => { // a refused constraint leaves the camera as it was
+    const accepted = await track().applyConstraints(at(fps, side)).then(() => true, (error) => {
+      cameraNote += `; ${side} at ${fps}: ${error.name}`;
+      return false;
+    });
+    if (accepted) {
+      cameraNote += `; ${side} at ${fps}: ${given()}`;
+    }
+    return accepted && rate() >= fps - 1;
+  };
+  const smooth = Math.min(highest, 60);
+  if (rate() < smooth - 1 && !(await reaches(smooth, 3840)) && !(await reaches(smooth, 1920))) {
+    await track().applyConstraints({ facingMode: { ideal: facing }, ...shape(most) }).catch(() => {});
+    cameraNote += `; kept: ${given()}`;
+    return;
+  }
+  if (highest > rate() + 1) {
+    const side = Math.max(track().getSettings().width ?? 0, track().getSettings().height ?? 0);
+    const before = area();
+    if (!(await reaches(highest, side)) || area() < before) {
+      await track().applyConstraints(at(smooth, side)).catch(() => {});
+    }
+  }
+}
+
+async function openCamera() {
+  stream?.getTracks().forEach((each) => each.stop());
+  stream = await askCamera(shape(steps[step]));
+  if (steps[step] === most) {
+    await fastest();
+  }
+  cameraFps = Math.round(track().getSettings().frameRate || 30);
+  video.srcObject = stream;
+  await video.play();
+  openedMs = clock();
+}
+
+let openedMs = 0;
+let reopening = false;
+
+function cameraStopped() {
+  return clock() - Math.max(lastUs / 1000, openedMs) > 3000;
+}
+
+/// A call, another app or a locked phone stop the camera, and it does not always come back on its own.
+async function keepCameraOpen() {
+  if (document.hidden || replaced || reopening || !cameraStopped()) {
+    return;
+  }
+  reopening = true;
+  await openCamera().catch(() => {});
+  openedMs = clock();
+  reopening = false;
+}
+
+/// The picture, whole and centred: during a take its size stays, however the phone is turned.
+function draw(context, canvas) {
+  const scale = Math.min(canvas.width / video.videoWidth, canvas.height / video.videoHeight);
+  const width = Math.round(video.videoWidth * scale);
+  const height = Math.round(video.videoHeight * scale);
+  if (width < canvas.width || height < canvas.height) {
+    context.fillStyle = '#000';
+    context.fillRect(0, 0, canvas.width, canvas.height);
+  }
+  context.drawImage(video, (canvas.width - width) / 2, (canvas.height - height) / 2, width, height);
+}
+
+function even(value) {
+  return Math.max(16, 2 * Math.round(value / 2));
+}
+
+let fitting = Promise.resolve();
+
+/// What is recorded on a step of `steps`.
+function sizeOn({ side, fps }) {
+  const scale = Math.min(1, (imagesOnly ? 1280 : side) / Math.max(video.videoWidth, video.videoHeight));
+  return { width: even(video.videoWidth * scale), height: even(video.videoHeight * scale),
+           fps: Math.min(cameraFps, imagesOnly ? 30 : fps) };
+}
+
+function sameSize(one, other) {
+  return one.width === other.width && one.height === other.height && one.fps === other.fps;
+}
+
+/// To the next step that asks less of the phone; false on the last one.
+function stepDown() {
+  const next = steps.findIndex((one, i) => i > step && !sameSize(sizeOn(one), sizeOn(steps[step])));
+  if (imagesOnly || next < 0) {
+    return false;
+  }
+  step = next;
+  return true;
+}
+
+/// Follows how the phone is held and what it can do, except during a take. One at a time.
+function fitSize() {
+  const result = fitting.then(fitNow);
+  fitting = result.catch(() => {});
+  return result;
+}
+
+async function fitNow() {
+  if (take || !video.videoWidth) {
+    return;
+  }
+  const next = sizeOn(steps[step]);
+  if (sameSize(next, size) && coder) {
+    if (!introduced) {
+      await introduce();
+    }
+    return;
+  }
+  introduced = false;
+  size = next;
+  Object.assign(picture, { width: size.width, height: size.height });
+  const previewScale = Math.min(1, previewSide / Math.max(size.width, size.height));
+  Object.assign(small, { width: even(size.width * previewScale), height: even(size.height * previewScale) });
+  frames = [];
+  coder?.close();
+  coder = null;
+  coder = await makeCoder();
+  if (!coder) {
+    imagesOnly = !stepDown();
+    return fitNow();
+  }
+  await introduce();
+}
+
+let introduced = false; // the PC knows the present size
+
+async function introduce() {
+  await ask('/api/hello', { name: phoneName(), ...size, h264: coder.images ? 0 : 1, camera: cameraNote },
+    { body: '' });
+  introduced = true;
+}
+
+function phoneName() {
+  const agent = navigator.userAgent;
+  return /iPhone/.test(agent) ? 'iPhone' : /iPad/.test(agent) ? 'iPad' : /Android/.test(agent) ? 'Android phone'
+    : 'Web browser';
+}
+
+// --- Compressing: every frame with the moment it was captured ---------------------------------------------------------
+
+let coder = null;
+let frames = [];   // compressed, oldest first: the last seconds, or what a take has not sent yet
+let skipped = 0;   // of the present take
+let lastUs = 0;
+const shown = [];  // when the last frames came, for the frame rate
+
+/// The level of H.264 that allows this size and rate, as its name in hexadecimal.
+function levelFor({ width, height, fps }) {
+  const blocks = Math.ceil(width / 16) * Math.ceil(height / 16);
+  // 4.0, 4.2, 5.1, 5.2, 6.0, 6.1, 6.2: frames up to 4K, up to 4K at 240 frames per second
+  const levels = [['28', 8192, 245760], ['2a', 8704, 522240], ['33', 36864, 983040], ['34', 36864, 2073600],
+                  ['3c', 139264, 4177920], ['3d', 139264, 8355840]];
+  return levels.find(([, largest, perSecond]) => blocks <= largest && blocks * fps <= perSecond)?.[0] ?? '3e';
+}
+
+/// 16 Mbit/s at 1080p and 30 fps; larger and faster pictures need less for each pixel.
+function bitrateFor({ width, height, fps }) {
+  return Math.max(4e6, 16e6 * (width * height / (1920 * 1080)) ** 0.75 * (fps / 30) ** 0.6);
+}
+
+/// H.264 when this browser can do it as GuitarCam needs it, or nothing; JPEG images once that was given up.
+async function makeCoder() {
+  if (imagesOnly) {
+    return imageCoder();
+  }
+  if ('VideoEncoder' in window && 'VideoFrame' in window) {
+    for (const profile of ['6400', '4d00', '42e0']) {
+      const config = { codec: `avc1.${profile}${levelFor(size)}`, width: size.width, height: size.height,
+                       framerate: size.fps, bitrate: Math.round(bitrateFor(size) * share), latencyMode: 'realtime', avc: { format: 'annexb' } };
+      try {
+        if ((await VideoEncoder.isConfigSupported(config)).supported) {
+          return videoCoder(config);
+        }
+      } catch { /* the next one */ }
+    }
+  }
+  return null;
+}
+
+let imagesOnly = false;
+
+/// From the next take on: one cannot change its kind of video, and the PC keeps what it got until here.
+function useImages() {
+  imagesOnly = true;
+  changeCoder();
+}
+
+function changeCoder() {
+  coder?.close();
+  coder = null;
+  void fitSize().catch(() => {});
+}
+
+function videoCoder(config) {
+  const usual = bitrateFor(size);
+  let encoder = null;
+  let keyUs = -Infinity;
+  let failures = 0; // since the last frame that came out
+
+  function begin() {
+    let description = null;
+    const mine = new VideoEncoder({
+      output(chunk, about) {
+        if (encoder !== mine) {
+          return;
+        }
+        description = about?.decoderConfig?.description ?? description;
+        const key = chunk.type === 'key';
+        let data = new Uint8Array(chunk.byteLength);
+        chunk.copyTo(data);
+        data = (description && withStartCodes(data, bytesOf(description), key)) ?? data;
+        if (key && !describesItself(data)) {
+          useImages();
+          return;
+        }
+        failures = 0;
+        keep({ us: chunk.timestamp, key, data });
+      },
+      error() {
+        if (encoder === mine) {
+          failed();
+        }
+      },
+    });
+    encoder = mine;
+    keyUs = -Infinity;
+    mine.configure(config);
+  }
+
+  /// The phone takes the encoder away when it is locked or busy: the next frame starts another one.
+  function failed() {
+    encoder = null;
+    if (++failures > 3) {
+      imagesOnly = !stepDown();
+      changeCoder();
+    }
+  }
+
+  return {
+    images: false,
+    direct: true,
+    add(us, source) {
+      if (!encoder) {
+        begin();
+      }
+      if (encoder.state !== 'configured') {
+        failed();
+        return false;
+      }
+      if (encoder.encodeQueueSize > 8) {
+        return false;
+      }
+      let frame = new VideoFrame(source, { timestamp: us });
+      const turned = frame.rotation || frame.flip || frame.displayWidth !== picture.width ||
+        frame.displayHeight !== picture.height;
+      if (source !== picture && turned) { // the encoder would not turn it: through the canvas, which draws it upright
+        frame.close();
+        this.direct = false;
+        draw(pictureContext, picture);
+        frame = new VideoFrame(picture, { timestamp: us });
+      }
+      const keyFrame = us - keyUs >= keyFrameEveryUs;
+      if (keyFrame) {
+        keyUs = us;
+      }
+      encoder.encode(frame, { keyFrame });
+      frame.close();
+      return true;
+    },
+    /// Another bit rate, from the next frame on.
+    compress(part) {
+      config.bitrate = Math.round(usual * part);
+      if (encoder?.state === 'configured') {
+        encoder.configure(config);
+      }
+    },
+    close() {
+      const last = encoder;
+      encoder = null;
+      if (last && last.state !== 'closed') {
+        last.close();
+      }
+    },
+  };
+}
+
+function bytesOf(buffer) {
+  return ArrayBuffer.isView(buffer) ? new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength)
+    : new Uint8Array(buffer);
+}
+
+/// Some browsers give the units of H.264 with their length in front and the parameters apart (`avcC`), whatever they
+/// were asked for. The same frame as Annex B; nothing if it is not written like that.
+function withStartCodes(data, avcC, key) {
+  const units = [];
+  const read = (bytes, at, lengthBytes) => {
+    let length = 0;
+    for (let i = 0; i < lengthBytes; ++i) {
+      length = length * 256 + bytes[at + i];
+    }
+    const start = at + lengthBytes;
+    if (!(length > 0) || start + length > bytes.length) {
+      return null;
+    }
+    units.push(bytes.subarray(start, start + length));
+    return start + length;
+  };
+  if (key) {
+    let at = 5;
+    for (const mask of [31, 255]) { // sequence parameters, then picture parameters
+      for (let count = avcC[at++] & mask; count > 0; --count) {
+        at = read(avcC, at, 2);
+        if (at === null) {
+          return null;
+        }
+      }
+    }
+  }
+  const lengthBytes = (avcC[4] & 3) + 1;
+  for (let at = 0; at < data.length;) {
+    at = read(data, at, lengthBytes);
+    if (at === null) {
+      return null;
+    }
+  }
+  const whole = new Uint8Array(units.reduce((sum, unit) => sum + 4 + unit.length, 0));
+  let at = 0;
+  for (const unit of units) {
+    whole.set([0, 0, 0, 1], at);
+    whole.set(unit, at + 4);
+    at += 4 + unit.length;
+  }
+  return whole;
+}
+
+/// Annex B with its parameters (a unit of type 7) in front, without which the PC could not read it.
+function describesItself(data) {
+  for (let i = 0; i + 3 < Math.min(data.length, 128); ++i) {
+    if (data[i] === 0 && data[i + 1] === 0 && data[i + 2] === 1 && (data[i + 3] & 31) === 7) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function imageCoder() {
+  let open = true;
+  let busy = 0;
+  return {
+    images: true,
+    add(us) {
+      if (busy > 0) {
+        return false;
+      }
+      ++busy;
+      picture.toBlob(async (blob) => {
+        const data = blob && new Uint8Array(await blob.arrayBuffer());
+        --busy;
+        if (open && data) {
+          keep({ us, key: true, data });
+        }
+      }, 'image/jpeg', 0.85);
+      return true;
+    },
+    compress() {},
+    close() { open = false; },
+  };
+}
+
+let queuedBytes = 0;
+
+function keep(frame) {
+  frames.push(frame);
+  if (take) {
+    queuedBytes += frame.data.length;
+    return;
+  }
+  // The seconds before a take, from a frame that can be shown on its own.
+  let start = 0;
+  for (let i = 1; i < frames.length && frames[i].us <= frame.us - keepBeforeTakeUs; ++i) {
+    if (frames[i].key) {
+      start = i;
+    }
+  }
+  frames.splice(0, start);
+}
+
+function onFrame(now, about) {
+  video.requestVideoFrameCallback(onFrame);
+  if (!coder || !size.width) {
+    return;
+  }
+  const exact = [about.captureTime, about.presentationTime].find(
+    (time) => time !== undefined && Math.abs(time - performance.now()) < 1000);
+  clock(); // notices a sleep before this frame is dated
+  const us = Math.max(microseconds((exact ?? now) + asleepMs), lastUs + 1);
+  lastUs = us;
+  const missed = about.presentedFrames - shownFrames - 1; // this page was not called for them
+  shownFrames = about.presentedFrames;
+  if (cameraFps > size.fps) { // the camera gives more than what is recorded
+    const everyUs = 1e6 / size.fps;
+    if (us < dueUs - everyUs / 4) {
+      return;
+    }
+    dueUs = Math.max(dueUs, us - everyUs) + everyUs;
+  } else if (take && missed > 0) {
+    skipped += missed;
+  }
+  if (take?.untilUs != null && us > take.untilUs + keyFrameEveryUs) {
+    return; // only what the take lacks is left to do
+  }
+  // The camera's own frame when it already has the recorded size: no copy of every picture, which at 4K costs time.
+  const direct = coder.direct && video.videoWidth === picture.width && video.videoHeight === picture.height;
+  if (!direct) {
+    draw(pictureContext, picture);
+  }
+  const room = queuedBytes <= queueLimitBytes;
+  const kept = room && coder.add(us, direct ? video : picture);
+  if (kept) {
+    shown.push(us);
+  } else {
+    skipped += take ? 1 : 0;
+  }
+}
+
+let shownFrames = 0;
+let dueUs = 0; // the next frame, when not all are recorded
+let share = 1; // of the usual bit rate
+
+/// A network that does not keep up with a take gets less to carry, long before frames would have to be skipped.
+function easeNetwork() {
+  if (take && !take.done && take.untilUs == null) {
+    const before = share;
+    if (queuedBytes > lateBytes) {
+      share = Math.max(0.2, share * 0.6);
+    } else if (queuedBytes < lateBytes / 10) {
+      share = Math.min(1, share * 1.25);
+    }
+    if (share !== before) {
+      coder?.compress(share);
+    }
+  }
+}
+
+// --- The conversation with the PC -------------------------------------------------------------------------------------
+
+let take = null; // { id, untilUs, batch, sending }
+let replaced = false;
+let reached = true;
+let everReached = false;
+
+/// Repeats `step` while the page is the camera; a network failure only makes it wait.
+async function repeat(everyMs, step) {
+  while (!replaced) {
+    try {
+      const pause = await step();
+      reached = true;
+      everReached = true;
+      await sleep(pause ?? everyMs);
+    } catch (error) {
+      if (error instanceof Replaced) {
+        replaced = true;
+      } else {
+        reached = false;
+        await sleep(500);
+      }
+    }
+  }
+}
+
+let exchange = {};
+let exchanges = 0;
+
+async function askTime() {
+  const sent = clock();
+  const host = await ask('/api/time', exchange, { timeoutMs: 3000 });
+  exchange = { sent: microseconds(sent), host, received: microseconds(clock()) };
+  return ++exchanges < 20 ? 50 : 1000;
+}
+
+let revision = 0;
+
+async function askOrders() {
+  const order = JSON.parse(await ask('/api/commands', { known: revision }, { timeoutMs: 25000 }));
+  revision = order.revision;
+  if (order.take === 0) {
+    take = null;
+    queuedBytes = 0;
+  } else if (take?.id !== order.take) {
+    // From the last frame that can be shown on its own before the start.
+    const start = frames.findLastIndex?.((frame) => frame.key && frame.us <= order.from) ?? 0;
+    frames.splice(0, Math.max(0, start));
+    skipped = 0;
+    queuedBytes = frames.reduce((sum, frame) => sum + frame.data.length, 0);
+    take = { id: order.take, untilUs: order.until, batch: 0, sending: null };
+  } else {
+    take.untilUs = order.until;
+  }
+  await fitSize();
+  return 0;
+}
+
+let batchBytes = 512 * 1024;
+
+/// The next frames of the take, as `parseFrames` in GuitarCam reads them; nothing while it is better to wait.
+function nextBatch() {
+  let count = 0;
+  let bytes = 0;
+  let last = false;
+  while (count < frames.length && count < largestBatchFrames && bytes < batchBytes) {
+    if (take.untilUs != null && frames[count].us > take.untilUs) {
+      last = true;
+      break;
+    }
+    bytes += headerBytes + frames[count].data.length;
+    ++count;
+  }
+  const now = microseconds(clock());
+  if (take.untilUs != null && count === frames.length && now > take.untilUs + 2e6) {
+    last = true; // the camera gives nothing more
+  }
+  if (!last && bytes < batchBytes && count < 8) {
+    return null;
+  }
+  const body = new Uint8Array(bytes);
+  const view = new DataView(body.buffer);
+  let at = 0;
+  for (const frame of frames.slice(0, count)) {
+    view.setBigInt64(at, BigInt(frame.us), true);
+    view.setUint32(at + 8, frame.data.length, true);
+    view.setUint8(at + 12, frame.key ? 1 : 0);
+    body.set(frame.data, at + headerBytes);
+    at += headerBytes + frame.data.length;
+  }
+  return { body, count, last };
+}
+
+async function sendVideo() {
+  const current = take;
+  if (!current || current.done) {
+    return 50;
+  }
+  current.sending ??= nextBatch(); // one that failed goes again as it was
+  const batch = current.sending;
+  if (!batch) {
+    return 50;
+  }
+  const started = performance.now();
+  let answer;
+  try {
+    answer = await ask('/api/video', { take: current.id, batch: current.batch, last: batch.last ? 1 : 0 },
+      { body: batch.body, timeoutMs: 30000 });
+  } catch (error) {
+    batchBytes = Math.max(smallestBatchBytes, batchBytes / 2);
+    throw error;
+  }
+  if (answer === 'full') {
+    return 200;
+  }
+  if (take !== current) {
+    return 0;
+  }
+  if (answer === 'unwanted') {
+    current.done = true;
+    return 0;
+  }
+  const spent = performance.now() - started;
+  batchBytes = spent < 500 ? Math.min(largestBatchBytes, batchBytes * 2)
+    : spent > 2000 ? Math.max(smallestBatchBytes, batchBytes / 2) : batchBytes;
+  for (const frame of frames.splice(0, batch.count)) {
+    queuedBytes -= frame.data.length;
+  }
+  current.sending = null;
+  ++current.batch;
+  current.done = batch.last;
+  return 0;
+}
+
+function secondsWaiting() {
+  if (!take || take.done || frames.length === 0) {
+    return 0;
+  }
+  const end = Math.min(frames.at(-1).us, take.untilUs ?? Infinity);
+  return Math.max(0, (end - frames[0].us) / 1e6);
+}
+
+async function sendPreview() {
+  if (!video.videoWidth || !size.width || document.hidden) {
+    return 200;
+  }
+  draw(smallContext, small);
+  const blob = await new Promise((done) => small.toBlob(done, 'image/jpeg', 0.6));
+  if (!blob) {
+    return 200;
+  }
+  await ask('/api/preview', {}, { body: blob });
+  return secondsWaiting() > 2 ? 1000 : previewEveryMs; // the take comes first
+}
+
+function report() {
+  const now = microseconds(clock());
+  while (now - shown[0] >= 1e6) { // also when no more frames come
+    shown.shift();
+  }
+  return ask('/api/status', { fps: shown.length, waiting: secondsWaiting().toFixed(1), skipped }, { body: '' })
+    .then(() => undefined);
+}
+
+// --- What the player sees ---------------------------------------------------------------------------------------------
+
+function say(text, detail, recording = false) {
+  if ($('state').textContent !== text) {
+    $('state').textContent = text;
+  }
+  $('state').classList.toggle('recording', recording);
+  $('detail').textContent = detail;
+}
+
+function show() {
+  const filming = take && take.untilUs == null && !take.done;
+  const sending = take && take.untilUs != null && !take.done;
+  $('turn').disabled = Boolean(filming || sending || reopening);
+  $('unreachable').hidden = replaced || reached || everReached;
+  void keepCameraOpen();
+  if (replaced) {
+    stream?.getTracks().forEach((track) => track.stop());
+    void wakeLock?.release().catch(() => {});
+    wakeLock = null;
+    say('Not connected', 'GuitarCam was closed or uses another phone. Scan its code again to come back.');
+  } else if (!reached) {
+    say('Looking for the PC…', take ? 'The video waits here. Keep this page open.' : 'Is this phone in the same Wi-Fi?');
+  } else if (cameraStopped()) {
+    say('The camera has stopped', 'Another app or a call may be using it. Trying again…');
+  } else if (filming) {
+    say('Recording', 'Keep this page open and the screen on.', true);
+  } else if (sending) {
+    say(`Sending the video… ${Math.ceil(secondsWaiting())} s left`, 'Keep this page open until it is done.');
+  } else {
+    say('Connected to GuitarCam', imagesOnly
+      ? 'This browser cannot compress video: the quality is lower. Start the take on the PC.'
+      : 'Start the take on the PC. Keep this page open and the screen on.');
+  }
+}
+
+let wakeLock = null;
+
+async function stayAwake() {
+  try {
+    wakeLock = await navigator.wakeLock?.request('screen');
+  } catch { /* the phone saves battery: the page asks to keep the screen on */ }
+}
+
+function problem(error) {
+  const texts = {
+    NotAllowedError: 'The browser may not use the camera. Allow it in the settings of this page and try again.',
+    NotFoundError: 'This device has no camera.',
+    NotReadableError: 'Another app is using the camera. Close it and try again.',
+  };
+  $('problem').textContent = texts[error.name] ?? `The camera did not start (${error.message}).`;
+  $('problem').hidden = false;
+  $('refused').hidden = error.name !== 'NotAllowedError';
+}
+
+async function start() {
+  $('start').disabled = true;
+  try {
+    await openCamera();
+  } catch (error) {
+    problem(error);
+    $('start').disabled = false;
+    return;
+  }
+  $('welcome').hidden = true;
+  $('camera').hidden = false;
+  await stayAwake();
+  video.addEventListener('resize', () => void fitSize().catch(() => {}));
+  video.requestVideoFrameCallback(onFrame);
+  document.addEventListener('visibilitychange', async () => {
+    if (!document.hidden && !replaced) {
+      openedMs = clock(); // a moment for the camera to come back by itself
+      await stayAwake();
+    }
+  });
+  setInterval(show, 250);
+  setInterval(easeNetwork, 3000);
+  while (!coder) { // connects, as soon as the PC is there
+    try {
+      await fitSize();
+    } catch (error) {
+      coder?.close();
+      coder = null;
+      replaced = error instanceof Replaced;
+      reached = false;
+    }
+    if (replaced) {
+      return;
+    }
+    await sleep(200);
+  }
+  void repeat(1000, askTime);
+  void repeat(0, askOrders);
+  void repeat(0, sendVideo);
+  void repeat(previewEveryMs, sendPreview);
+  void repeat(500, report);
+}
+
+function showHelp() {
+  stream?.getTracks().forEach((track) => track.stop());
+  $('welcome').hidden = true;
+  $('camera').hidden = true;
+  $('help').hidden = false;
+}
+
+$('certificate').href = `/certificate?${new URLSearchParams({ k: key })}`;
+$('start').addEventListener('click', start);
+$('refused').addEventListener('click', showHelp);
+$('trust').addEventListener('click', () => {
+  $('helpTitle').textContent = 'Open this page without a warning';
+  $('helpReason').textContent = 'The video already travels encrypted. The browser warns because it does not know your PC: '
+    + 'with its certificate the warning goes away, and no other computer can pass for it. You only do this once.';
+  $('back').hidden = false;
+  showHelp();
+});
+$('back').addEventListener('click', () => {
+  $('help').hidden = true;
+  $('welcome').hidden = false;
+});
+$('unreachable').addEventListener('click', showHelp);
+$('turn').addEventListener('click', async () => {
+  const before = facing;
+  facing = facing === 'environment' ? 'user' : 'environment';
+  step = 0; // another camera, other limits
+  $('turn').disabled = true; // until `show` says otherwise
+  reopening = true;
+  try {
+    await openCamera();
+  } catch {
+    facing = before;
+    await openCamera().catch(() => {});
+  }
+  reopening = false;
+  await fitSize().catch(() => {});
+});
+if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia || !('requestVideoFrameCallback' in video)) {
+  showHelp();
+}
+</script>
+</body>
+</html>

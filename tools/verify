@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# Copyright (C) 2026 Ruben
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# The single local quality gate: run it inside `nix develop` before every commit.
+# Steps: secret scan · include rules · formatting · debug build (warnings are errors) · all tests · clang-tidy on the
+# C++ files changed against the branch base · ASan/UBSan build + all tests · TSan build + [concurrency] tests.
+# Usage: tools/verify [--quick]   (--quick skips the sanitizer builds)
+# Presets: local-* when CMakeUserPresets.json exists (your own presets), linux-* otherwise;
+# override with GC_PRESET_PREFIX=linux.
+# Output: one line per step, then one summary line. Exit status: 0 when every step passed, 1 otherwise.
+# Full step logs: build/verify/<step>.log
+# Parallelism: one compile/clang-tidy job per 2 GiB of RAM available at the start (a JUCE translation unit under ASan peaks above
+# 1 GiB; one job per core ran a 14 GiB machine out of memory). Override with GC_JOBS=<n>.
+# One run at a time per user, whatever the checkout: a second run waits for the first (two at once also ran out of memory).
+
+set -uo pipefail
+cd "$(git rev-parse --show-toplevel)"
+
+if ! command -v cmake >/dev/null || ! command -v clang-tidy >/dev/null || ! command -v gitleaks >/dev/null ||
+    ! command -v flock >/dev/null || ! command -v xvfb-run >/dev/null; then
+    echo "verify: cmake/clang-tidy/gitleaks/flock/xvfb-run not found; run inside the dev shell: nix develop -c tools/verify"
+    exit 1
+fi
+
+prefix="${GC_PRESET_PREFIX:-}"
+if [[ -z "$prefix" ]]; then
+    [[ -f CMakeUserPresets.json ]] && prefix=local || prefix=linux
+fi
+quick=false
+
+exec {lock}>"${XDG_RUNTIME_DIR:-/tmp}/guitarcam-verify.lock"
+if ! flock --nonblock "$lock"; then
+    echo "verify: another run is in progress; waiting for it to finish"
+    flock "$lock" || exit 1
+fi
+
+mem_jobs=$(($(awk '/^MemAvailable:/ {print $2}' /proc/meminfo) / (2 * 1024 * 1024)))
+jobs="${GC_JOBS:-$((mem_jobs < 1 ? 1 : (mem_jobs < $(nproc) ? mem_jobs : $(nproc))))}"
+export CMAKE_BUILD_PARALLEL_LEVEL="$jobs"
+[[ "${1:-}" == "--quick" ]] && quick=true
+
+logs=build/verify
+mkdir -p "$logs"
+failed=()
+passed=()
+
+step() {
+    local name="$1"
+    shift
+    local log="$logs/$name.log"
+    if "$@" >"$log" 2>&1; then
+        echo "  ✓ $name"
+        passed+=("$name")
+    else
+        echo "  ✗ $name (log: $log)"
+        tail -n 25 "$log" | sed 's/^/      /'
+        failed+=("$name")
+    fi
+}
+
+build_and_test() {
+    local preset="$1"
+    shift
+    cmake --preset "$preset" && cmake --build --preset "$preset" &&
+        xvfb-run -a ctest --preset "$preset" "$@" # some tests open windows: a desktop should not see them
+}
+
+# C++ translation units changed since the last push of this branch (its upstream; main for a branch never pushed), plus new
+# files; a changed header brings its .cpp.
+# GC_TIDY_BASE=<ref> overrides the base (e.g. GC_TIDY_BASE=main to check the whole branch).
+changed_sources() {
+    local base upstream='@{upstream}'
+    base="$(git merge-base HEAD "${GC_TIDY_BASE:-$upstream}" 2>/dev/null || git merge-base HEAD origin/main 2>/dev/null ||
+        git merge-base HEAD main 2>/dev/null || git rev-list --max-parents=0 HEAD)"
+    { git diff --name-only "$base" -- '*.h' '*.cpp'; git ls-files --others --exclude-standard -- '*.h' '*.cpp'; } \
+        | grep -E '^(src|tests)/' | grep -v '^tests/architecture/includes/' | sort -u | while read -r f; do
+            case "$f" in
+                *.cpp) [[ -f "$f" ]] && echo "$f" ;;
+                *.h) [[ -f "${f%.h}.cpp" ]] && echo "${f%.h}.cpp" ;;
+            esac
+        done | sort -u
+}
+
+tidy_changed() {
+    mapfile -t sources < <(changed_sources)
+    if ((${#sources[@]} == 0)); then
+        echo "no changed C++ sources"
+        return 0
+    fi
+    echo "clang-tidy on ${#sources[@]} files: ${sources[*]}"
+    run-clang-tidy -p "build/$prefix-debug" -j "$jobs" -quiet "${sources[@]}"
+}
+
+# Secrets (keys, tokens, passwords): every commit, uncommitted changes to tracked files, and new untracked files.
+scan_secrets() {
+    gitleaks git --no-banner --redact . &&
+        gitleaks git --no-banner --redact --pre-commit . &&
+        git ls-files --others --exclude-standard -z | xargs -0 -r -n1 gitleaks dir --no-banner --redact
+}
+
+echo "verify ($prefix presets, $jobs jobs):"
+step secrets scan_secrets
+step includes tools/check-includes
+step format tools/format-check
+step build-and-tests build_and_test "$prefix-debug"
+step clang-tidy tidy_changed
+if ! $quick; then
+    step asan build_and_test "$prefix-asan"
+    step tsan build_and_test "$prefix-tsan"
+fi
+
+if ((${#failed[@]} == 0)); then
+    echo "verify: OK — ${passed[*]}"
+    exit 0
+fi
+echo "verify: FAILED — ${failed[*]} (passed: ${passed[*]:-none})"
+exit 1

@@ -1,0 +1,6 @@
+# Tests use the project's rules (../.clang-tidy) with one exception:
+# bugprone-unchecked-optional-access: tests check `REQUIRE(x.has_value())` before using `x`; Catch2's REQUIRE ends the
+# test case when it fails, but the checker cannot see that, so it flags every access after it.
+InheritParentConfig: true
+Checks: >
+  -bugprone-unchecked-optional-access

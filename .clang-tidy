@@ -1,0 +1,37 @@
+# GuitarCam lint rules (cpp-guidelines). Every disabled check says why; a NOLINT needs a comment with the reason.
+Checks: >
+  -*,
+  bugprone-*,
+  cppcoreguidelines-*,
+  modernize-*,
+  performance-*,
+  readability-*,
+  -bugprone-easily-swappable-parameters,
+  -cppcoreguidelines-avoid-magic-numbers,
+  -readability-magic-numbers,
+  -cppcoreguidelines-avoid-const-or-ref-data-members,
+  -modernize-use-trailing-return-type,
+  -readability-identifier-length,
+  -cppcoreguidelines-avoid-do-while,
+  -readability-function-cognitive-complexity
+# Why the exclusions: swappable parameters and magic numbers flag ordinary domain code (sample rates, sizes);
+# reference members are how ports are injected (pure DI); trailing return types and short loop names
+# are a matter of taste we do not adopt; do-while and cognitive complexity fire inside Catch2's macros.
+WarningsAsErrors: '*'
+HeaderFilterRegex: '.*/GuitarCam/(src|tests)/.*'
+CheckOptions:
+  readability-identifier-naming.NamespaceCase: lower_case
+  readability-identifier-naming.ClassCase: CamelCase
+  readability-identifier-naming.StructCase: CamelCase
+  readability-identifier-naming.EnumCase: CamelCase
+  readability-identifier-naming.EnumConstantCase: CamelCase
+  readability-identifier-naming.FunctionCase: camelBack
+  readability-identifier-naming.MethodCase: camelBack
+  readability-identifier-naming.VariableCase: camelBack
+  readability-identifier-naming.ParameterCase: camelBack
+  readability-identifier-naming.ConstexprVariableCase: camelBack
+  readability-identifier-naming.PrivateMemberSuffix: _
+  readability-identifier-naming.ProtectedMemberSuffix: _
+  readability-implicit-bool-conversion.AllowPointerConditions: true
+  cppcoreguidelines-special-member-functions.AllowSoleDefaultDtor: true
+  cppcoreguidelines-special-member-functions.AllowImplicitlyDeletedCopyOrMove: true

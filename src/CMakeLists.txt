@@ -1,0 +1,22 @@
+# Copyright (C) 2026 Ruben
+# SPDX-License-Identifier: AGPL-3.0-only
+
+add_subdirectory(core/base)
+add_subdirectory(core/audio)
+add_subdirectory(core/plugins)
+add_subdirectory(core/record)
+add_subdirectory(core/session)
+add_subdirectory(core/video)
+add_subdirectory(core/application)
+add_subdirectory(adapters/ffmpeg/audio)
+add_subdirectory(adapters/ffmpeg/capture)
+add_subdirectory(adapters/ffmpeg/cli)
+add_subdirectory(adapters/juce/audio_device)
+add_subdirectory(adapters/juce/audio_files)
+add_subdirectory(adapters/juce/plugin_host)
+add_subdirectory(adapters/juce/runtime)
+add_subdirectory(adapters/juce/store)
+add_subdirectory(adapters/juce/ui)
+add_subdirectory(adapters/net/phone)
+add_subdirectory(adapters/os)
+add_subdirectory(app)

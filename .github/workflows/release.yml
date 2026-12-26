@@ -1,0 +1,96 @@
+name: Release
+
+# Builds a tagged version on GitHub, so that anyone can check that the published installer and ZIP come from this source:
+# tests, packages, checks the installer, attests where the files were built, and attaches them and their SHA-256 to the
+# release of that tag (which must exist).
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Version tag to build and publish, e.g. v1.0.0"
+        required: true
+
+permissions:
+  contents: write # attach the files to the release
+  id-token: write # sign the build provenance
+  attestations: write
+
+jobs:
+  windows:
+    name: Windows installer and ZIP
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      # The three ZIP files of tools/build-ffmpeg-windows; configuration checks them against their pinned SHA-256.
+      FFMPEG_RELEASE: ffmpeg-n9.1-34-g0cad0744d7-guitarcam
+      NSIS_VERSION: "3.13"
+      NSIS_SHA256: ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag }}
+
+      - name: Download FFmpeg and NSIS
+        run: |
+          gh release download $env:FFMPEG_RELEASE --repo $env:GITHUB_REPOSITORY -p "*.zip" -D "$env:RUNNER_TEMP\ffmpeg"
+          $zip = "$env:RUNNER_TEMP\nsis.zip"
+          Invoke-WebRequest "https://downloads.sourceforge.net/project/nsis/NSIS%203/$env:NSIS_VERSION/nsis-$env:NSIS_VERSION.zip" -OutFile $zip -UserAgent "curl"
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $env:NSIS_SHA256) { throw "NSIS download: SHA-256 mismatch" }
+          Expand-Archive $zip -DestinationPath $env:RUNNER_TEMP
+
+      # The Ninja generator needs the MSVC developer environment (compiler, Ninja, SDK paths) in every later step.
+      - name: Enter the MSVC developer environment
+        run: |
+          $before = @{}
+          Get-ChildItem env: | ForEach-Object { $before[$_.Name] = $_.Value }
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments "-arch=x64 -host_arch=x64"
+          Get-ChildItem env: | Where-Object { $before[$_.Name] -ne $_.Value } |
+            ForEach-Object { "$($_.Name)=$($_.Value)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8 }
+
+      - name: Configure
+        run: |
+          $ffmpeg = "$env:RUNNER_TEMP/ffmpeg/$env:FFMPEG_RELEASE"
+          cmake --preset windows-release "-DGC_FFMPEG_ARCHIVE=$ffmpeg-lgpl-shared.zip" "-DGC_FFMPEG_CLI_ARCHIVE=$ffmpeg-gpl.zip" `
+            "-DGC_FFMPEG_SOURCE_ARCHIVE=$ffmpeg-source.zip" "-DGC_MAKENSIS=$env:RUNNER_TEMP/nsis-$env:NSIS_VERSION/makensis.exe"
+
+      - name: Build
+        run: cmake --build --preset windows-release
+
+      - name: Test
+        run: |
+          $env:PATH = "$((Get-Item build/windows-release/_deps/ffmpeg-*-guitarcam-gpl/bin).FullName);$env:PATH"
+          ctest --preset windows-release
+
+      - name: Package
+        run: |
+          cmake --build --preset windows-release --target gc_installer
+          cpack --preset windows-release
+          Copy-Item build/windows-release/GuitarCam-*-setup.exe build/package/
+          $setup = (Get-Item build/package/GuitarCam-*-setup.exe).FullName
+          $zip = (Get-Item build/package/GuitarCam-*.zip).FullName
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools/check-installer.ps1 $setup $zip
+          if ($LASTEXITCODE -ne 0) { throw "check-installer failed" }
+          Push-Location build/package
+          Get-ChildItem GuitarCam-* | ForEach-Object { "{0}  {1}" -f (Get-FileHash $_ -Algorithm SHA256).Hash.ToLower(), $_.Name } |
+            Out-File SHA256SUMS.txt -Encoding ascii
+          Get-Content SHA256SUMS.txt
+          Pop-Location
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: build/package/GuitarCam-*
+
+      - name: Attach to the release
+        run: gh release upload $env:TAG @((Get-Item build/package/GuitarCam-*, build/package/SHA256SUMS.txt).FullName) --clobber
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: GuitarCam-windows-x64
+          path: build/package/
+          retention-days: 7
+          compression-level: 0 # already compressed

@@ -1,0 +1,52 @@
+# GuitarCam C++ style. clang-format 21 is the authority; tools/format-check enforces it.
+BasedOnStyle: LLVM
+Language: Cpp
+Standard: c++20
+ColumnLimit: 120
+IndentWidth: 4
+ContinuationIndentWidth: 4
+AccessModifierOffset: -4
+NamespaceIndentation: None
+FixNamespaceComments: true
+LineEnding: LF
+InsertNewlineAtEOF: true
+
+# K&R braces: attached everywhere except function bodies.
+BreakBeforeBraces: Custom
+BraceWrapping:
+  AfterFunction: true
+  SplitEmptyFunction: false
+  SplitEmptyRecord: false
+  SplitEmptyNamespace: false
+InsertBraces: true
+
+PointerAlignment: Left
+ReferenceAlignment: Left
+AlignAfterOpenBracket: DontAlign
+AlignOperands: DontAlign
+AllowShortFunctionsOnASingleLine: Inline
+AllowShortLambdasOnASingleLine: All
+AllowShortCaseLabelsOnASingleLine: true
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+AllowShortBlocksOnASingleLine: Never
+BreakConstructorInitializers: BeforeComma
+PackConstructorInitializers: Never
+BreakTemplateDeclarations: Yes
+AlwaysBreakBeforeMultilineStrings: false
+SpaceBeforeCpp11BracedList: false
+Cpp11BracedListStyle: true
+
+# Include groups (cpp-guidelines): own header, project, JUCE, third-party, standard library.
+SortIncludes: CaseSensitive
+IncludeBlocks: Regroup
+IncludeIsMainRegex: '(Tests)?$'
+IncludeCategories:
+  - Regex: '^"'
+    Priority: 1
+  - Regex: '^<juce_'
+    Priority: 2
+  - Regex: '^<[^>]*[./][^>]*>'
+    Priority: 3
+  - Regex: '^<'
+    Priority: 4

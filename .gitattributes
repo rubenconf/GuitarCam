@@ -1,0 +1,21 @@
+# Normalise text to LF in the repository and in working trees.
+* text=auto eol=lf
+
+# Windows scripts need CRLF.
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary assets and fixtures.
+*.png binary
+*.jpg binary
+*.ico binary
+*.ttf binary
+*.otf binary
+*.wav binary
+*.flac binary
+*.mp3 binary
+*.mjpeg binary
+*.mkv binary
+*.mp4 binary
+*.zip binary

@@ -1,0 +1,46 @@
+# Build trees and CMake/CTest output
+/build/
+/out/
+/Testing/
+/compile_commands.json
+
+# Personal CMake presets (local source overrides)
+CMakeUserPresets.json
+
+# Nix and direnv
+/result
+/result-*
+/.direnv/
+
+# Editor and tool caches
+/.cache/
+/.vscode/
+/.idea/
+*.swp
+*~
+
+# Secrets: never in the repository (tools/verify also scans for them)
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+.netrc
+.git-credentials
+
+# Operating system files
+.DS_Store
+Thumbs.db
+
+# Recordings, logs, packages and SDKs that may not be redistributed
+*.mkv
+*.mov
+*.mp4
+*.wav
+*.log
+*.zip
+*.dmp
+/ASIOSDK*/

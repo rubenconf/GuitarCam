@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Copyright (C) 2026 Ruben
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Checks that every C++ source in the repository is formatted with the repo's .clang-format.
+# Usage: tools/format-check [--fix]   (--fix rewrites the files instead of checking them)
+# Exit status: 0 when every file is formatted, 1 otherwise (clang-format prints each difference).
+
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+
+# Tracked and new (not ignored) sources; the include-rule fixtures are test data, not code.
+mapfile -t files < <(git ls-files --cached --others --exclude-standard -- '*.h' '*.hpp' '*.cpp' \
+    | grep -v '^tests/architecture/includes/' | while read -r f; do [[ -f "$f" ]] && echo "$f"; done)
+
+if [[ "${1:-}" == "--fix" ]]; then
+    clang-format -i "${files[@]}"
+    echo "format-check: formatted ${#files[@]} files"
+    exit 0
+fi
+
+if clang-format --dry-run --Werror "${files[@]}"; then
+    echo "format-check: OK (${#files[@]} files)"
+else
+    echo "format-check: files above are not formatted; run tools/format-check --fix"
+    exit 1
+fi

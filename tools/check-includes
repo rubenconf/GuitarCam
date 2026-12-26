@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# Copyright (C) 2026 Ruben
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Checks the #include rules of the hexagonal architecture that the linker cannot:
+#   core     : standard C++ headers (<name>, no extension) and project headers under "core/" only;
+#   adapters : project headers from "core/" and from their own adapter folder only
+#              (exception: adapters/ffmpeg/cli may include adapters/os);
+#              JUCE adapters may include only the JUCE modules allowed for their capability,
+#              FFmpeg headers only in adapters/ffmpeg, JUCE headers only in adapters/juce, network headers only in
+#              adapters/net.
+#   app      : anything.
+# Usage: tools/check-includes [source-root]   (default: src)
+# Exit status: 0 when every include follows the rules, 1 otherwise (each violation is printed).
+
+set -euo pipefail
+
+root="${1:-src}"
+
+declare -A juce_allowed=(
+    [runtime]="juce_core juce_events"
+    [store]="juce_core juce_data_structures"
+    [audio_device]="juce_audio_basics juce_audio_devices juce_audio_utils juce_gui_basics"
+    [plugin_host]="juce_audio_processors juce_audio_processors_headless juce_events juce_gui_basics"
+    [audio_files]="juce_audio_basics juce_audio_formats"
+    [ui]="juce_gui_basics juce_gui_extra juce_audio_utils juce_audio_formats"
+)
+
+# Header-only utility libraries vetted for the core, as include-path prefixes.
+core_utility_prefixes=("rigtorp/") # SPSCQueue
+
+violations=0
+
+report() {
+    echo "$1:$2: $3: #include $4"
+    violations=$((violations + 1))
+}
+
+is_core_utility() {
+    local header="$1" prefix
+    for prefix in "${core_utility_prefixes[@]}"; do
+        [[ "$header" == "$prefix"* ]] && return 0
+    done
+    return 1
+}
+
+check_core() {
+    local file="$1" line="$2" kind="$3" header="$4"
+    if [[ "$kind" == "<" ]]; then
+        if [[ "$header" == *.* || "$header" == */* ]] && ! is_core_utility "$header"; then
+            report "$file" "$line" "core may include only standard C++ headers" "<$header>"
+        fi
+    elif [[ "$header" != core/* ]]; then
+        report "$file" "$line" "core may include only core headers" "\"$header\""
+    fi
+}
+
+check_adapter() {
+    local file="$1" line="$2" kind="$3" header="$4" library="$5" capability="$6"
+    if [[ "$kind" == "\"" ]]; then
+        local own_folder="adapters/$library/${capability:+$capability/}"
+        if [[ "$header" == core/* || "$header" == "$own_folder"* ]]; then
+            return
+        fi
+        if [[ "$library/$capability" == "ffmpeg/cli" && "$header" == adapters/os/* ]]; then
+            return
+        fi
+        report "$file" "$line" "adapter may include only core headers and its own headers" "\"$header\""
+        return
+    fi
+
+    if [[ "$header" == juce_* ]]; then
+        if [[ "$library" != "juce" ]]; then
+            report "$file" "$line" "JUCE headers only in JUCE adapters" "<$header>"
+            return
+        fi
+        local module="${header%%/*}"
+        if [[ " ${juce_allowed[$capability]:-} " != *" $module "* ]]; then
+            report "$file" "$line" "JUCE module not allowed for adapters/juce/$capability" "<$header>"
+        fi
+    elif [[ "$header" == libav* || "$header" == libsw* ]]; then
+        if [[ "$library" != "ffmpeg" ]]; then
+            report "$file" "$line" "FFmpeg headers only in FFmpeg adapters" "<$header>"
+        fi
+    elif [[ "$header" == httplib.h || "$header" == mbedtls/* || "$header" == psa/* || "$header" == qrcodegen.hpp ]]; then
+        if [[ "$library" != "net" ]]; then
+            report "$file" "$line" "Network headers only in network adapters" "<$header>"
+        fi
+    fi
+}
+
+while IFS= read -r -d '' file; do
+    relative="${file#"$root"/}"
+    line_number=0
+    while IFS= read -r text || [[ -n "$text" ]]; do
+        line_number=$((line_number + 1))
+        if [[ "$text" =~ ^[[:space:]]*#[[:space:]]*include[[:space:]]*([\<\"])([^\>\"]+)[\>\"] ]]; then
+            kind="${BASH_REMATCH[1]}"
+            header="${BASH_REMATCH[2]}"
+            case "$relative" in
+                core/*)
+                    check_core "$file" "$line_number" "$kind" "$header" ;;
+                adapters/os/*)
+                    check_adapter "$file" "$line_number" "$kind" "$header" "os" "" ;;
+                adapters/*/*/*)
+                    rest="${relative#adapters/}"
+                    library="${rest%%/*}"
+                    rest="${rest#*/}"
+                    capability="${rest%%/*}"
+                    check_adapter "$file" "$line_number" "$kind" "$header" "$library" "$capability" ;;
+            esac
+        fi
+    done < "$file"
+done < <(find "$root" -type f \( -name '*.h' -o -name '*.hpp' -o -name '*.cpp' \) -print0 2>/dev/null)
+
+if (( violations > 0 )); then
+    echo "check-includes: $violations violation(s)"
+    exit 1
+fi
+echo "check-includes: OK"

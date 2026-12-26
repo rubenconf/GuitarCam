@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <!-- A guitar pick with a record light. Own artwork; colours from Theme.h: surfaceRaised, textPrimary, recording. -->
+  <rect x="16" y="16" width="480" height="480" rx="108" fill="#20232a"/>
+  <path d="M256 92 C340 92 412 114 412 170 C412 262 318 424 256 424 C194 424 100 262 100 170 C100 114 172 92 256 92 Z" fill="#f2f4f7"/>
+  <circle cx="256" cy="216" r="72" fill="#ff5c5c"/>
+</svg>

@@ -1,0 +1,4 @@
+# LeakSanitizer suppressions for third-party system libraries only; never add GuitarCam or JUCE code here.
+# ALSA loads PipeWire's ALSA plugin when JUCE lists audio devices; PipeWire keeps module allocations until exit.
+leak:libpipewire-0.3.so
+leak:libasound.so

@@ -1,0 +1,15 @@
+GuitarCam
+Copyright (C) 2026 Ruben
+
+GuitarCam is free software: you can redistribute it and/or modify it under the terms of the GNU Affero General Public
+License, version 3, as published by the Free Software Foundation. The full text is in the file LICENSE.
+
+GuitarCam is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty
+of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for more details.
+
+Additional term under section 7(b) of the GNU Affero General Public License, version 3:
+copies and modified versions must keep this notice, and must keep the attribution "GuitarCam, created by Ruben" in the
+"About" section of the program's settings or, in a version without one, in its other legal notices. A modified version may
+add that it was changed and by whom.
+
+Third-party components keep their own licences. They are listed in THIRD_PARTY_NOTICES.txt, which the build creates.

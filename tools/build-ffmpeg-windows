@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# Copyright (C) 2026 Ruben
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Builds the FFmpeg that GuitarCam ships on Windows from two source archives, so that its complete source is small
+# enough to ship with every copy (GPL/LGPL corresponding source):
+#   - <name>-lgpl-shared.zip: the FFmpeg libraries as DLLs, with headers and MSVC import libraries. FFmpeg's own
+#     code only (no external libraries), under the LGPL. GuitarCam links them.
+#   - <name>-gpl.zip: ffmpeg.exe, a separate program GuitarCam runs to make the video. FFmpeg's own code, x264
+#     and LAME (an MP3 encoder: the tests make MP3 songs with it), linked statically, under the GPL.
+#   - <name>-source.zip: what the two are made from: the three source archives, this script and a ReadMe.
+# Run it in an MSYS2 UCRT64 shell with make, diffutils, mingw-w64-ucrt-x86_64-gcc, -nasm and -pkgconf installed:
+#   tools/build-ffmpeg-windows <ffmpeg-source.tar.gz> <x264-source.tar.bz2> <lame-source.tar.gz> <output-folder>
+# The three archives GuitarCam uses (also inside the -source.zip of every copy):
+#   https://codeload.github.com/FFmpeg/FFmpeg/tar.gz/0cad0744d7b8346c4100412f72cf338f814862d9
+#   https://code.videolan.org/videolan/x264/-/archive/0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee/x264-0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee.tar.bz2
+#   https://downloads.sourceforge.net/project/lame/lame/3.100/lame-3.100.tar.gz
+# The outputs are pinned by SHA-256 in cmake/FFmpeg.cmake and cmake/Packaging.cmake.
+
+set -euo pipefail
+
+if (($# != 4)); then
+    echo "usage: tools/build-ffmpeg-windows <ffmpeg-source.tar.gz> <x264-source.tar.bz2> <lame-source.tar.gz> <output-folder>" >&2
+    exit 1
+fi
+ffmpeg_archive="$(realpath "$1")"
+x264_archive="$(realpath "$2")"
+lame_archive="$(realpath "$3")"
+mkdir -p "$4"
+out="$(realpath "$4")"
+script="$(realpath "${BASH_SOURCE[0]}")"
+name=ffmpeg-n9.1-34-g0cad0744d7-guitarcam
+jobs="${JOBS:-$(nproc)}" # JOBS=2 on a machine with little memory
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+mkdir -p "$work/ffmpeg" "$work/x264" "$work/lame"
+tar -xzf "$ffmpeg_archive" -C "$work/ffmpeg" --strip-components=1
+tar -xjf "$x264_archive" -C "$work/x264" --strip-components=1
+tar -xzf "$lame_archive" -C "$work/lame" --strip-components=1
+
+# Nothing from the build machine slips in: no autodetected libraries, only what is named here.
+common=(--disable-autodetect --enable-w32threads --disable-doc --disable-debug --disable-network)
+
+echo "== x264"
+(cd "$work/x264" && ./configure --prefix="$work/x264-install" --enable-static --disable-cli --disable-opencl \
+    --enable-strip && make -j"$jobs" && make install) >"$work/x264.log" 2>&1 || { tail -40 "$work/x264.log"; exit 1; }
+
+echo "== LAME"
+(cd "$work/lame" && ./configure --prefix="$work/lame-install" --enable-static --disable-shared --disable-frontend \
+    --disable-decoder && make -j"$jobs" && make install) >"$work/lame.log" 2>&1 || { tail -40 "$work/lame.log"; exit 1; }
+
+echo "== FFmpeg libraries (LGPL, shared)"
+lgpl="$work/$name-lgpl-shared"
+mkdir -p "$work/build-lgpl"
+(cd "$work/build-lgpl" && "$work/ffmpeg/configure" --prefix="$lgpl" "${common[@]}" --enable-shared --disable-static \
+    --disable-programs --extra-ldflags=-static-libgcc --extra-libs="-Wl,-Bstatic -lwinpthread -Wl,-Bdynamic" && make -j"$jobs" && make install) >"$work/lgpl.log" 2>&1 || { tail -40 "$work/lgpl.log"; exit 1; }
+# MSVC import libraries (<library>.lib) from the export lists FFmpeg writes next to each DLL.
+for def in "$lgpl"/lib/*.def; do
+    library="$(basename "$def" .def)" # e.g. avcodec-63
+    dlltool -m i386:x86-64 -d "$def" -D "$library.dll" -l "$lgpl/lib/${library%-*}.lib"
+done
+rm -rf "$lgpl/share" "$lgpl/lib/pkgconfig" "$lgpl"/lib/*.dll.a "$lgpl"/bin/*.lib # only what GuitarCam builds with
+cp "$work/ffmpeg/COPYING.LGPLv2.1" "$lgpl/LICENSE.txt"
+
+echo "== ffmpeg.exe (GPL, static, with x264 and LAME)"
+gpl="$work/$name-gpl"
+mkdir -p "$work/build-gpl"
+(cd "$work/build-gpl" && PKG_CONFIG_PATH="$work/x264-install/lib/pkgconfig" "$work/ffmpeg/configure" --prefix="$gpl" \
+    "${common[@]}" --enable-gpl --enable-libx264 --enable-libmp3lame --enable-static --disable-shared --disable-ffplay \
+    --disable-ffprobe --pkg-config-flags=--static --extra-cflags="-I$work/lame-install/include" \
+    --extra-ldflags="-static -L$work/lame-install/lib" && make -j"$jobs" && make install) >"$work/gpl.log" 2>&1 ||
+    { tail -40 "$work/gpl.log"; exit 1; }
+rm -rf "$gpl/include" "$gpl/lib" "$gpl/share"
+cp "$work/ffmpeg/COPYING.GPLv3" "$gpl/LICENSE.txt"
+# The MinGW-w64 runtime that the DLLs and ffmpeg.exe contain: its licences go with them.
+mkdir -p "$gpl/runtime-licenses"
+licenses="$MINGW_PREFIX/share/licenses"
+cp "$licenses/crt/COPYING.MinGW-w64-runtime.txt" "$licenses/crt/COPYING.MinGW-w64.txt" "$gpl/runtime-licenses/"
+cp "$licenses/winpthreads/COPYING" "$gpl/runtime-licenses/winpthreads-COPYING.txt"
+cp "$licenses/libgcc/COPYING.RUNTIME" "$gpl/runtime-licenses/libgcc-COPYING.RUNTIME.txt"
+cp "$licenses/libgcc/COPYING3" "$gpl/runtime-licenses/libgcc-COPYING3.txt"
+
+echo "== check: they need no DLL that Windows 10 does not have, besides each other"
+system='^(api-ms-win-crt-.*|kernel32|user32|gdi32|ole32|oleaut32|shell32|shlwapi|avicap32|bcrypt|advapi32|ws2_32)\.dll$'
+for binary in "$lgpl"/bin/*.dll "$gpl"/bin/ffmpeg.exe; do
+    if objdump -p "$binary" | awk '/DLL Name/ {print $3}' | grep -viE "$system" | grep -vE '^(av|sw)[a-z]+-[0-9]+\.dll$'; then
+        echo "$(basename "$binary") needs the DLLs above" >&2
+        exit 1
+    fi
+done
+
+echo "== source"
+source="$work/$name-source"
+mkdir -p "$source"
+cp "$ffmpeg_archive" "$x264_archive" "$lame_archive" "$script" "$source/"
+cat >"$source/ReadMe.txt" <<EOF
+The complete source of the FFmpeg that comes with GuitarCam on Windows.
+
+$(basename "$ffmpeg_archive")   FFmpeg 9.1 (commit 0cad0744d7b8346c4100412f72cf338f814862d9), LGPL 2.1 or later / GPL 3
+$(basename "$x264_archive")     x264 (commit 0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee), GPL 2 or later
+$(basename "$lame_archive")      LAME 3.100, LGPL 2 or later
+$(basename "$script")           the script that builds the FFmpeg libraries (DLLs) and ffmpeg.exe from these three archives
+
+The DLLs contain FFmpeg's own code only. ffmpeg.exe contains FFmpeg, x264 and LAME, and the MinGW-w64 runtime (GCC runtime
+library exception, MIT/BSD-style notices in THIRD_PARTY_NOTICES.txt). They were built in MSYS2 (UCRT64) with GCC
+$(gcc -dumpfullversion) and NASM $(nasm -v | awk '{print $3}').
+EOF
+
+echo "== archives"
+rm -f "$out/$name"-{lgpl-shared,gpl,source}.zip
+(cd "$work" && for part in lgpl-shared gpl source; do
+    powershell.exe -NoProfile -Command "Compress-Archive -Path '$(cygpath -w "$work/$name-$part")' \
+        -DestinationPath '$(cygpath -w "$out/$name-$part.zip")'"
+done)
+(cd "$out" && sha256sum "$name"-{lgpl-shared,gpl,source}.zip)
